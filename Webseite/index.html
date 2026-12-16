@@ -441,6 +441,9 @@ function sheetEinmischen(t, S) {
   t.sheet = { bis: String(S.bis || ""), ab: String(S.ab || ""), titel: String(S.titel || "Google Sheet"), nV: nV, nZ: nZ, summe: summe };
 }
 function sheetWarnung() {
+  if (D.nurSheet && D.sheet) return el("div", { class: "warnung", style: "color:var(--text);border-color:var(--line);background:var(--panel)" },
+    "Noch keine Daten aus dem Spiel. Angezeigt wird nur der Stand des " + D.sheet.titel + " bis " + D.sheet.bis +
+    ". Sobald AuctionLog exportiert (im Spiel /reload oder ausloggen), kommen Auktionen und neue Verkäufe dazu.");
   if (!D.sheet || !D.sheet.ab) return null;
   const ab = datumZahl(D.sheet.ab);
   const fehlt = [];
@@ -1087,6 +1090,16 @@ async function start() {
   } catch (e) {
     hinweis("Daten nicht verfügbar", e.message);
     return;
+  }
+  if (SHEET && !Object.keys(DATEN).length) {
+    // noch kein Export aus dem Spiel: nur das Sheet zeigen
+    try {
+      const c = /^[A-Za-z]+$/.test(String(SHEET.char || "")) ? SHEET.char : "Gilde";
+      const t = exportLesen("CoAAuctionLogWeb_" + c + ' = { ["v"] = 2, ["char"] = "' + c + '", ["datum"] = "' +
+        String(SHEET.bis || "").replace(/[^0-9.]/g, "") + '", ["zeit"] = "" }');
+      t.nurSheet = true;
+      DATEN[c] = t;
+    } catch (e) { console.warn("Sheet allein nicht darstellbar", e); }
   }
   try { sheetEinmischen(sheetZiel(), SHEET); } catch (e) { console.warn("Sheet nicht eingemischt", e); }
   waehlen();
