@@ -295,6 +295,7 @@ function adresseLesen() {
   const h = location.hash.replace(/^#/, "");
   const p = new URLSearchParams(h.includes("=") ? h : "gist=" + h);
   Z.gist = p.get("gist") || null;
+  Z.sheet = p.get("sheet") || null;
   Z.v = p.get("v") || "konten";
   if (!["konten", "spieler", "verkaeufe", "angebote", "laeufe", "lauf", "zahlungen", "anmelden"].includes(Z.v)) Z.v = "konten";
   if (Z.ansicht !== Z.v + "|" + (p.get("s") || "")) { Z.ansicht = Z.v + "|" + (p.get("s") || ""); Z.mehr = 1; }
@@ -303,6 +304,7 @@ function adresseLesen() {
 }
 function adresse(v, s) {
   const p = new URLSearchParams();
+  if (Z.sheet) p.set("sheet", Z.sheet);
   if (Z.gist) p.set("gist", Z.gist);
   if (Z.c) p.set("c", Z.c);
   p.set("v", v);
@@ -441,7 +443,145 @@ function sheetEinmischen(t, S) {
     .filter(o => o && o.namen.length);
   t.sheet = { bis: String(S.bis || ""), ab: String(S.ab || ""), titel: String(S.titel || "Google Sheet"), nV: nV, nZ: nZ, summe: summe };
 }
+// ---------------------------------------------------------------------
+// Live-Modus: Daten direkt aus dem Google Sheet (#sheet=<Kennung>)
+// ---------------------------------------------------------------------
+const LIVE_BLATT = { runs: "INI-Runs2", aus: "INI-Auszahlung2", ueb: "Übersicht nr.2" };
+const LIVE_TAKT = 5 * 60 * 1000;   // alle 5 Minuten neu abrufen
+const istLive = () => !!(D && D.live);
+async function gvizLesen(id, blatt) {
+  const url = "https://docs.google.com/spreadsheets/d/" + encodeURIComponent(id) +
+    "/gviz/tq?tqx=out:json&headers=0&sheet=" + encodeURIComponent(blatt);
+  let text;
+  try {
+    const r = await fetch(url, { cache: "no-store" });
+    text = await r.text();
+  } catch (e) {
+    throw new Error("Das Google Sheet ist nicht erreichbar. Ist es für „Jeder mit dem Link: Betrachter“ freigegeben?");
+  }
+  const a = text.indexOf("setResponse("), b = text.lastIndexOf(")");
+  if (a < 0 || b <= a) throw new Error("Das Google Sheet ist nicht lesbar. In Google Sheets: Teilen → Allgemeiner Zugriff → „Jeder mit dem Link“ → Betrachter.");
+  let j;
+  try { j = JSON.parse(text.slice(a + 12, b)); } catch (e) { throw new Error("Antwort von Google nicht lesbar (Blatt „" + blatt + "“)."); }
+  if (j.status === "error") {
+    const f = (j.errors || [])[0] || {};
+    throw new Error("Google meldet beim Blatt „" + blatt + "“: " + (f.detailed_message || f.message || f.reason || "Fehler"));
+  }
+  return ((j.table && j.table.rows) || []).map(r => (r.c || []).map(c => c ? { v: c.v, f: c.f } : null));
+}
+function gvText(c) { if (!c || c.v === null || c.v === undefined) return ""; return String(typeof c.v === "string" ? c.v : (c.f || c.v)).trim(); }
+function gvZahl(c) {
+  if (!c || c.v === null || c.v === undefined || c.v === "") return null;
+  if (typeof c.v === "number") return c.v;
+  const t = String(c.f || c.v).replace(/[^0-9,.\-]/g, "");
+  if (!t) return null;
+  const n = Number(t.includes(",") ? t.replace(/\./g, "").replace(",", ".") : t);
+  return isFinite(n) ? n : null;
+}
+function gvDatum(c) {
+  if (!c || c.v === null || c.v === undefined) return "";
+  const m = /^Date\((\d+),(\d+),(\d+)/.exec(String(c.v));
+  const zwei = x => (x < 10 ? "0" : "") + x;
+  if (m) return zwei(+m[3]) + "." + zwei(+m[2] + 1) + "." + m[1];
+  const t = String(c.f || c.v).trim();
+  const d = /^(\d{1,2})\.(\d{1,2})\.(\d{4})/.exec(t);
+  if (d) return zwei(+d[1]) + "." + zwei(+d[2]) + "." + d[3];
+  return "";
+}
+function sheetAusTabellen(runs, aus, ueb) {
+  const zaehl = {}, kanon = {};
+  const merk = n => { zaehl[n] = (zaehl[n] || 0) + 1; };
+  const R = [], P = [];
+  let verteilt = 0, null0 = 0;
+  for (const r of runs) {
+    const datum = gvDatum(r[0]), item = gvText(r[1]);
+    if (!datum || !item) continue;
+    const grp = [];
+    for (let i = 4; i <= 16; i++) { const n = gvText(r[i]); if (n) { grp.push(n); merk(n); } }
+    if (!grp.length) continue;
+    R.push({ datum: datum, item: item, preis: gvZahl(r[3]), roh: r[3], t: gvText(r[19]).toLowerCase(), grp: grp });
+  }
+  for (const r of aus) {
+    const n = gvText(r[0]), b = gvZahl(r[2]);
+    if (!n || b === null || !b) continue;
+    merk(n);
+    P.push({ datum: gvDatum(r[1]), n: n, b: b, info: gvText(r[3]) });
+  }
+  if (!R.length) throw new Error("Im Blatt „" + LIVE_BLATT.runs + "“ wurden keine Verkäufe gefunden. Wurde das Blatt umbenannt oder umgebaut?");
+  const vorhanden = {};
+  for (const n of Object.keys(zaehl)) vorhanden[n.toLowerCase()] = true;
+  const soll = {};
+  for (const r of ueb) {
+    const n = gvText(r[0]), b = gvZahl(r[1]);
+    if (n && b !== null && vorhanden[n.toLowerCase()]) { kanon[n.toLowerCase()] = n; soll[n] = b; }
+  }
+  for (const n of Object.keys(zaehl).sort((a, b) => zaehl[b] - zaehl[a])) if (!kanon[n.toLowerCase()]) kanon[n.toLowerCase()] = n;
+  const namen = [], idx = {};
+  const nr = n => { const k = kanon[n.toLowerCase()]; if (idx[k] === undefined) { idx[k] = namen.length; namen.push(k); } return idx[k]; };
+  const verkauf = [], offen = [], zahlung = [];
+  for (const x of R) {
+    const g = x.grp.map(nr);
+    if (x.preis !== null && x.preis > 0) verkauf.push([x.datum, x.item, x.preis, g]);
+    else if (x.t === "verteilt") verteilt++;
+    else if (!x.roh || x.roh.v === null || x.roh.v === "") offen.push([x.datum, x.item, g]);
+    else null0++;
+  }
+  for (const x of P) zahlung.push([x.datum, nr(x.n), x.b, x.info]);
+  let letztes = "";
+  for (const d of [...verkauf.map(v => v[0]), ...offen.map(v => v[0]), ...zahlung.map(z => z[0])])
+    if (d && datumZahl(d) > datumZahl(letztes || "01.01.1970")) letztes = d;
+  // Gegenprobe mit "Uebersicht nr.2"
+  const ist = {};
+  for (const [, , p, g] of verkauf) for (const i of g) ist[namen[i]] = (ist[namen[i]] || 0) + p / g.length;
+  for (const [, i, b] of zahlung) ist[namen[i]] = (ist[namen[i]] || 0) - b;
+  const abw = Object.keys(soll).filter(n => Math.abs((ist[n] || 0) - soll[n]) > 0.05)
+    .map(n => ({ n: n, seite: ist[n] || 0, sheet: soll[n] }));
+  return { v: 1, titel: "Google Sheet", char: "Gilde", bis: letztes, ab: "", namen: namen,
+    verkauf: verkauf, offen: offen, zahlung: zahlung,
+    info: { verteilt: verteilt, null0: null0, abw: abw, verglichen: Object.keys(soll).length } };
+}
+async function liveLaden() {
+  const [runs, aus, ueb] = await Promise.all([
+    gvizLesen(Z.sheet, LIVE_BLATT.runs), gvizLesen(Z.sheet, LIVE_BLATT.aus),
+    gvizLesen(Z.sheet, LIVE_BLATT.ueb).catch(() => [])]);
+  const S = sheetAusTabellen(runs, aus, ueb);
+  const t = exportLesen('CoAAuctionLogWeb_Gilde = { ["v"] = 2, ["char"] = "Gilde", ["datum"] = "", ["zeit"] = "" }');
+  t.nurSheet = true;
+  sheetEinmischen(t, S);
+  t.datum = S.bis;
+  t.live = { abruf: new Date(), info: S.info, fehler: null };
+  return { Gilde: t };
+}
+let LIVE_UHR = null;
+function liveTakt() {
+  if (LIVE_UHR) clearInterval(LIVE_UHR);
+  LIVE_UHR = setInterval(liveAktualisieren, LIVE_TAKT);
+}
+async function liveAktualisieren() {
+  if (!Z.sheet) return;
+  try {
+    DATEN = await liveLaden();
+  } catch (e) {
+    if (D && D.live) { D.live.fehler = e.message; D.live.fehlerZeit = new Date(); zeichnen(); }
+    return;
+  }
+  waehlen();
+  const fokus = document.activeElement;
+  if (fokus && fokus.tagName === "INPUT" && fokus.id !== "suche") return;   // nicht beim Tippen stoeren
+  zeichnen();
+}
+const uhrzeit = d => d ? String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0") : "…";
+
 function sheetWarnung() {
+  if (istLive()) {
+    const L = D.live, out = [];
+    if (L.fehler) out.push(el("div", { class: "warnung" }, "Aktualisierung um " + uhrzeit(L.fehlerZeit) +
+      " fehlgeschlagen: " + L.fehler + " Angezeigt wird der Stand von " + uhrzeit(L.abruf) + "."));
+    if (L.info && L.info.abw.length) out.push(el("div", { class: "warnung" },
+      "Abweichung zu „" + LIVE_BLATT.ueb + "“ bei " + L.info.abw.map(a => a.n + " (Seite " + N(a.seite) + ", Sheet " + N(a.sheet) + ")").join(", ") +
+      ". Wurde das Sheet umgebaut?"));
+    return out.length ? el("div", null, out) : null;
+  }
   if (D.nurSheet && D.sheet) return el("div", { class: "warnung", style: "color:var(--text);border-color:var(--line);background:var(--panel)" },
     "Noch keine Daten aus dem Spiel. Angezeigt wird nur der Stand des " + D.sheet.titel + " bis " + D.sheet.bis +
     ". Sobald AuctionLog exportiert (im Spiel /reload oder ausloggen), kommen Auktionen und neue Verkäufe dazu.");
@@ -534,6 +674,7 @@ function sortieren(a, std) {
 }
 
 function ansichtKonten() {
+  if (istLive()) return liveKonten();
   const S = liste(D.spieler).filter(s => treffer(s.n));
   const sp = [
     { t: "Spieler", sort: "n" }, { t: "Läufe", z: 1, schmal: 1, sort: "l" },
@@ -553,6 +694,22 @@ function ansichtKonten() {
       "Steht noch zu = Aus Verkäufen + Gutschrift von Hand − Bereits ausgezahlt. ",
       "Klick auf einen Spieler zeigt, aus welchen Verkäufen seine Dias stammen.",
       D.sheet ? " Bis " + D.sheet.bis + " sind die Stände aus dem " + D.sheet.titel + " enthalten." : ""),
+    tabelleBauen(sp, zeilen, { sortKey: true })];
+}
+
+function liveKonten() {
+  const S = liste(D.spieler).filter(s => treffer(s.n));
+  const sp = [{ t: "Spieler", sort: "n" }, { t: "Aus Verkäufen", z: 1, schmal: 1, sort: "gut" },
+    { t: "Bereits ausgezahlt", z: 1, sort: "aus" }, { t: "Steht noch zu", z: 1, sort: "saldo" }];
+  sortieren(S, { k: "saldo", ab: true });
+  const strich = () => el("span", { class: "muted" }, "–");
+  const zeilen = S.map(s => el("tr", { class: "klick", on: { click: () => gehe("spieler", s.n) } },
+    zelle(s.n), zelle(s.gut ? dia(s.gut) : strich(), sp[1]), zelle(s.aus ? dia(s.aus) : strich(), sp[2]),
+    zelle(el("strong", null, dia(s.saldo, neg(s.saldo) ? "minus" : "dia")), sp[3])));
+  return [
+    sheetWarnung(),
+    el("p", { class: "muted", style: "margin:0 0 10px" },
+      "Steht noch zu = Aus Verkäufen − Bereits ausgezahlt. Klick auf einen Spieler zeigt, aus welchen Verkäufen seine Dias stammen."),
     tabelleBauen(sp, zeilen, { sortKey: true })];
 }
 
@@ -593,15 +750,16 @@ function ansichtSpieler(name) {
   }
   const s = gefunden;
   out.push(el("div", { class: "kopf" }, el("h2", null, s.n), s.g === 0 ? el("span", { class: "badge gast" }, "Gast") : null));
+  const live = istLive();
   out.push(el("div", { class: "kpis", style: "margin-top:12px" },
-    kpi("Aus Verkäufen", dia(s.gut)), kpi("Gutschrift von Hand", dia(s.ein)),
+    kpi("Aus Verkäufen", dia(s.gut)), live ? null : kpi("Gutschrift von Hand", dia(s.ein)),
     kpi("Bereits ausgezahlt", dia(s.aus)),
     kpi(neg(s.saldo) ? "Zu viel ausgezahlt" : "Steht noch zu", dia(Math.abs(s.saldo), neg(s.saldo) ? "minus" : "dia"))));
   out.push(el("div", { class: "panel rechnung" },
-    el("span", null, "Rechnung: "), dia(s.gut), el("span", { class: "muted" }, " aus Verkäufen  + "),
-    dia(s.ein), el("span", { class: "muted" }, " von Hand  − "), dia(s.aus),
+    el("span", null, "Rechnung: "), dia(s.gut), el("span", { class: "muted" }, live ? " aus Verkäufen  − " : " aus Verkäufen  + "),
+    live ? null : dia(s.ein), live ? null : el("span", { class: "muted" }, " von Hand  − "), dia(s.aus),
     el("span", { class: "muted" }, " ausgezahlt  = "), el("strong", null, dia(s.saldo, neg(s.saldo) ? "minus" : "dia")),
-    s.sheet ? el("div", { class: "muted", style: "margin-top:6px;font-size:13px" },
+    (s.sheet && !live) ? el("div", { class: "muted", style: "margin-top:6px;font-size:13px" },
       "Davon aus dem " + D.sheet.titel + " (bis " + D.sheet.bis + "): " + N(s.sheet.gut) + " Dia aus Verkäufen, " +
       N(s.sheet.aus) + " Dia ausgezahlt.") : null));
   const A = anteileVon(name);
@@ -612,19 +770,24 @@ function ansichtSpieler(name) {
     out.push(el("p", { class: "muted" }, "Dazu eingestellt und ihm zugeordnet: " + offenFuer.length +
       " Angebot(e), voraussichtlich " + N(summe) + " Dia, sobald verkauft."));
   }
-  out.push(tabelleBauen([{ t: "Verkauft am" }, { t: "Gegenstand" }, { t: "Aus Lauf", schmal: 1 },
-    { t: "Erlös", z: 1, schmal: 1 }, { t: "Geteilt durch", z: 1, schmal: 1 }, { t: "Anteil", z: 1 }],
+  if (live) {
+    const offen = liste(D.sheetOffen).filter(o => o.namen.includes(name));
+    if (offen.length) out.push(el("p", { class: "muted" }, "Dazu " + offen.length +
+      " Gegenstände noch nicht verkauft, in deren Gruppe " + name + " steht (siehe „Noch nicht verkauft“)."));
+  }
+  out.push(tabelleBauen([{ t: "Verkauft am" }, { t: "Gegenstand" }, live ? null : { t: "Aus Lauf", schmal: 1 },
+    { t: "Erlös", z: 1, schmal: 1 }, { t: "Geteilt durch", z: 1, schmal: 1 }, { t: "Anteil", z: 1 }].filter(Boolean),
     A.map(a => el("tr", null,
       zelle(a.datum, { dat: 1 }),
       zelle([(a.n > 1 ? a.n + "x " : "") + (a.item || ""), a.wert ? el("div", { class: "wert" }, a.wert) : null]),
-      zelle(a.lauf ? el("a", { href: adresse("lauf", a.lauf.key) }, laufText(a.lauf))
+      live ? null : zelle(a.lauf ? el("a", { href: adresse("lauf", a.lauf.key) }, laufText(a.lauf))
         : (a.sheet ? el("span", { class: "badge sheet", style: "margin-left:0" }, "Sheet")
           : el("span", { class: "badge" }, "von Hand zugeordnet")), { schmal: 1 }),
       zelle(dia(a.betrag), { z: 1, schmal: 1 }), zelle(a.m + " Spieler", { z: 1, schmal: 1 }),
       zelle(dia(a.je), { z: 1 }))),
     { leer: "Noch keine Anteile aus Gildenverkäufen." }));
   const Zl = liste(D.zahlungen).filter(z => z.name === name);
-  out.push(el("h2", null, "Gutschriften von Hand und Auszahlungen"));
+  out.push(el("h2", null, live ? "Auszahlungen" : "Gutschriften von Hand und Auszahlungen"));
   out.push(zahlungsTabelle(Zl, false));
   return out;
 }
@@ -633,6 +796,12 @@ function ansichtVerkaeufe() {
   const LM = laufMap();
   const V = liste(D.verkaeufe).filter(v => treffer(v.item, v.wert, v.k, ...liste(v.hand),
     ...liste(v.teile).map(t => laufText(LM[t.lauf]))));
+  if (istLive()) {
+    const sp = [{ t: "Datum" }, { t: "Gegenstand" }, { t: "Erlös", z: 1 }, { t: "Gruppe" }, { t: "Je Spieler", z: 1 }];
+    return [sheetWarnung(), tabelleBauen(sp, V.map(v => el("tr", null,
+      zelle(v.datum, { dat: 1 }), zelle(v.item), zelle(dia(v.preis), { z: 1 }),
+      zelle(liste(v.hand).join(", ")), zelle(dia(v.handJe), { z: 1 }))), { leer: "Keine Verkäufe." })];
+  }
   const sp = [{ t: "Datum" }, { t: "Gegenstand" }, { t: "Erlös", z: 1 }, { t: "Lauf" }, { t: "Je Spieler", z: 1 }, { t: "Käufer", schmal: 1 }];
   const zeilen = V.map(v => {
     const T = liste(v.teile);
@@ -700,6 +869,15 @@ function ansichtLauf(key) {
 }
 
 function zahlungsTabelle(Zl, mitName) {
+  if (istLive()) {
+    const sp = [{ t: "Datum" }];
+    if (mitName) sp.push({ t: "Spieler" });
+    sp.push({ t: "Betrag", z: 1 }, { t: "Info" });
+    return tabelleBauen(sp, Zl.map(z => el("tr", null, zelle(z.datum, { dat: 1 }),
+      mitName ? zelle(el("a", { href: adresse("spieler", z.name) }, z.name)) : null,
+      zelle(el("span", { class: "minus" }, "−" + N(z.b) + " Dia"), { z: 1 }), zelle(z.notiz || ""))),
+      { leer: "Keine Auszahlungen." });
+  }
   const sp = [{ t: "Datum" }];
   if (mitName) sp.push({ t: "Spieler" });
   sp.push({ t: "Betrag", z: 1 }, { t: "Quelle", schmal: 1 }, { t: "Notiz", schmal: 1 });
@@ -771,7 +949,21 @@ function gleicheNamen(a, b) {
   return x.length === y.length && x.every((v, i) => v === y[i]);
 }
 
+function liveOffen() {
+  const O = liste(D.sheetOffen).filter(o => treffer(o.item, ...o.namen))
+    .slice().sort((x, y) => datumZahl(y.datum) - datumZahl(x.datum) || y.i - x.i);
+  return [sheetWarnung(),
+    el("p", { class: "muted", style: "margin:0 0 10px" },
+      liste(D.sheetOffen).length + " Gegenstände im Sheet ohne Verkaufspreis. Sobald im Sheet ein Preis eingetragen ist, ",
+      "wandern sie zu den Verkäufen und werden auf die Gruppe verteilt."),
+    tabelleBauen([{ t: "Datum" }, { t: "Gegenstand" }, { t: "Gruppe" }, { t: "Spieler", z: 1, schmal: 1 }],
+      O.map(o => el("tr", null, zelle(o.datum, { dat: 1 }), zelle(o.item), zelle(o.namen.join(", ")),
+        zelle(String(o.namen.length), { z: 1, schmal: 1 }))),
+      { leer: liste(D.sheetOffen).length ? "Keine Treffer." : "Alles verkauft." })];
+}
+
 function ansichtAngebote() {
+  if (istLive()) return liveOffen();
   const A = liste(D.angebote).filter(a => treffer(a.item, a.wert, ...(ZU[a.aid] || a.hand || [])));
   const summe = A.reduce((x, a) => x + (a.netto || 0), 0);
   const edit = !!ANM.login;
@@ -1033,16 +1225,25 @@ function zeichnen() {
 
   const namen = Object.keys(DATEN);
   const kopf = el("header", null, el("h1", null, "Beutebuch"),
-    el("span", { class: "stand" }, "Stand " + (D.datum || "?") + " " + (D.zeit || "") + "  ·  " + (D.char || "")),
+    istLive()
+      ? el("span", { class: "stand" }, "Live aus dem Google Sheet  ·  letzter Eintrag " + (D.datum || "?") +
+          "  ·  abgerufen " + uhrzeit(D.live.abruf) + "  ·  ",
+          el("a", { on: { click: () => { D.live.abruf = null; zeichnen(); liveAktualisieren(); } } }, "jetzt aktualisieren"))
+      : el("span", { class: "stand" }, "Stand " + (D.datum || "?") + " " + (D.zeit || "") + "  ·  " + (D.char || "")),
     namen.length > 1 ? el("select", { on: { change: e => { Z.c = e.target.value; waehlen(); gehe(Z.v === "spieler" || Z.v === "lauf" ? "konten" : Z.v); } } },
       namen.map(n => { const o = el("option", { value: n }, n); if (D.char === n) o.selected = true; return o; })) : null);
   const kpis = el("div", { class: "kpis" },
     kpi("Verdient aus Gildenverkäufen", dia(verdient)),
     kpi("Bereits ausgezahlt", dia(aus)),
     kpi("Steht noch zur Auszahlung", dia(offen), vonHand ? "inkl. " + N(vonHand) + " Dia Gutschriften von Hand" : null),
-    kpi("Potenzielle Einnahmen", el("a", { href: adresse("angebote"), class: "dia" }, N(D.potenzial || 0) + " Dia")));
+    istLive()
+      ? kpi("Noch nicht verkauft", el("a", { href: adresse("angebote"), class: "dia" }, N(liste(D.sheetOffen).length) + " Gegenstände"))
+      : kpi("Potenzielle Einnahmen", el("a", { href: adresse("angebote"), class: "dia" }, N(D.potenzial || 0) + " Dia")));
   const aktiv = (Z.v === "spieler") ? "konten" : (Z.v === "lauf" ? "laeufe" : (Z.v === "anmelden" ? "angebote" : Z.v));
-  const nav = el("nav", null, REITER.map(([v, t]) =>
+  const reiter = istLive()
+    ? [["konten", "Konten"], ["verkaeufe", "Verkäufe"], ["angebote", "Noch nicht verkauft"], ["zahlungen", "Auszahlungen"]]
+    : REITER;
+  const nav = el("nav", null, reiter.map(([v, t]) =>
     el("button", { class: v === aktiv ? "an" : null, on: { click: () => { Z.sort = null; gehe(v); } } }, t)),
     el("input", { id: "suche", type: "search", placeholder: "Suchen …", value: Z.q,
       on: { input: e => { Z.q = e.target.value; Z.mehr = 1; zeichnen(); } } }));
@@ -1057,7 +1258,14 @@ function zeichnen() {
   else if (Z.v === "anmelden") inhalt = ansichtAnmelden();
   else inhalt = ansichtKonten();
 
-  const fuss = el("footer", null,
+  const fuss = istLive() ? el("footer", null,
+    "Quelle: Google Sheet, Blätter „" + LIVE_BLATT.runs + "“ und „" + LIVE_BLATT.aus + "“. ",
+    "Erlös zu gleichen Teilen auf die eingetragenen Spieler, wie im Sheet. ",
+    "Gegenstände ohne Preis gelten als noch nicht verkauft, Zeilen mit „verteilt“ und Preis 0 zählen nicht. ",
+    D.live.info && D.live.info.verglichen ? "Gegenprobe mit „" + LIVE_BLATT.ueb + "“: " +
+      (D.live.info.abw.length ? D.live.info.abw.length + " Abweichungen. " : "alle " + D.live.info.verglichen + " Stände stimmen. ") : "",
+    "Die Seite holt alle 5 Minuten den neuen Stand.")
+  : el("footer", null,
     el("div", { style: "margin-bottom:6px" }, ANM.login
       ? ["Angemeldet als " + ANM.login + " · ", el("a", { on: { click: abmelden } }, "Abmelden")]
       : el("a", { href: adresse("anmelden") }, "Anmelden (Kassenwart)")),
@@ -1081,6 +1289,19 @@ function hinweis(titel, ...text) {
 async function start() {
   adresseLesen();
   schluesselLaden();
+  if (Z.sheet) {
+    try {
+      DATEN = await liveLaden();
+    } catch (e) {
+      hinweis("Sheet nicht lesbar", e.message);
+      return;
+    }
+    waehlen();
+    document.title = "Beutebuch";
+    zeichnen();
+    liveTakt();
+    return;
+  }
   if (!Z.gist) {
     hinweis("Beutebuch", "Dieser Link ist unvollständig: hinter dem # fehlt die Kennung der Daten.",
       "Den vollständigen Link zeigt das Hochladeprogramm (Link-anzeigen.cmd).");
@@ -1114,9 +1335,9 @@ async function start() {
 }
 
 window.addEventListener("hashchange", () => {
-  const gistVorher = Z.gist;
+  const gistVorher = Z.gist, sheetVorher = Z.sheet;
   adresseLesen();
-  if (Z.gist !== gistVorher) { start(); return; }
+  if (Z.gist !== gistVorher || Z.sheet !== sheetVorher) { start(); return; }
   if (D) { waehlen(); zeichnen(); window.scrollTo(0, 0); }
 });
 start();
