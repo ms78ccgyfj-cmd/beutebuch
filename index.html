@@ -832,7 +832,7 @@ function ansichtSpieler(name) {
     if (offen.length) out.push(el("p", { class: "muted" }, "Dazu " + offen.length +
       " Gegenstände noch nicht verkauft, in deren Gruppe " + name + " steht (siehe „Noch nicht verkauft“)."));
   }
-  out.push(tabelleBauen([{ t: "Verkauft am" }, { t: "Gegenstand" }, live ? null : { t: "Aus Lauf", schmal: 1 },
+  out.push(tabelleBauen([{ t: live ? "Lootdatum" : "Verkauft am" }, { t: "Gegenstand" }, live ? null : { t: "Aus Lauf", schmal: 1 },
     { t: "Erlös", z: 1, schmal: 1 }, { t: "Geteilt durch", z: 1, schmal: 1 }, { t: "Anteil", z: 1 }].filter(Boolean),
     A.map(a => el("tr", null,
       zelle(a.datum, { dat: 1 }),
@@ -854,8 +854,12 @@ function ansichtVerkaeufe() {
   const V = liste(D.verkaeufe).filter(v => treffer(v.item, v.wert, v.k, ...liste(v.hand),
     ...liste(v.teile).map(t => laufText(LM[t.lauf]))));
   if (istLive()) {
-    const sp = [{ t: "Datum" }, { t: "Gegenstand" }, { t: "Erlös", z: 1 }, { t: "Gruppe" }, { t: "Je Spieler", z: 1 }];
-    return [sheetWarnung(), tabelleBauen(sp, V.map(v => el("tr", null,
+    const sp = [{ t: "Lootdatum" }, { t: "Gegenstand" }, { t: "Erlös", z: 1 }, { t: "Gruppe" }, { t: "Je Spieler", z: 1 }];
+    return [sheetWarnung(),
+      el("p", { class: "muted", style: "margin:0 0 10px" },
+        "Sortiert nach Lootdatum, dem Datum der Zeile im Sheet. Den Verkaufstag kennt das Sheet nicht: " +
+        "Ein frisch eingetragener Preis steht unter dem Datum seines Laufs, nicht oben."),
+      tabelleBauen(sp, V.map(v => el("tr", null,
       zelle(v.datum, { dat: 1 }), zelle(v.item), zelle(dia(v.preis), { z: 1 }),
       zelle(liste(v.hand).join(", ")), zelle(dia(v.handJe), { z: 1 }))), { leer: "Keine Verkäufe." })];
   }
@@ -1013,7 +1017,7 @@ function liveOffen() {
     el("p", { class: "muted", style: "margin:0 0 10px" },
       liste(D.sheetOffen).length + " Gegenstände im Sheet ohne Verkaufspreis. Sobald im Sheet ein Preis eingetragen ist, ",
       "wandern sie zu den Verkäufen und werden auf die Gruppe verteilt."),
-    tabelleBauen([{ t: "Datum" }, { t: "Gegenstand" }, { t: "Gruppe" }, { t: "Spieler", z: 1, schmal: 1 }],
+    tabelleBauen([{ t: "Lootdatum" }, { t: "Gegenstand" }, { t: "Gruppe" }, { t: "Spieler", z: 1, schmal: 1 }],
       O.map(o => el("tr", null, zelle(o.datum, { dat: 1 }), zelle(o.item), zelle(o.namen.join(", ")),
         zelle(String(o.namen.length), { z: 1, schmal: 1 }))),
       { leer: liste(D.sheetOffen).length ? "Keine Treffer." : "Alles verkauft." })];
@@ -1109,7 +1113,7 @@ function sheetOffenListe() {
     el("p", { class: "muted", style: "margin:0 0 10px" },
       "Gegenstände aus dem " + D.sheet.titel + " ohne Verkaufspreis (Stand " + D.sheet.bis + "). ",
       "Sobald ein Angebot der Sheet-Gruppe zugeordnet ist, steht hier sein Preis; nach dem Verkauf wandert die Zeile nach unten."),
-    tabelleBauen([{ t: "Datum" }, { t: "Gegenstand" }, { t: "Gruppe", schmal: 1 }, { t: "Status" }], zeilenOffen,
+    tabelleBauen([{ t: "Lootdatum" }, { t: "Gegenstand" }, { t: "Gruppe", schmal: 1 }, { t: "Status" }], zeilenOffen,
       { leer: offen.length ? "Keine Treffer." : "Alles aus dem Sheet ist verkauft." })];
   if (fertig.length) {
     out.push(el("h2", null, "Aus dem Sheet inzwischen verkauft", el("small", null, fertig.length + " Gegenstände")));
